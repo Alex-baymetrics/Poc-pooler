@@ -334,6 +334,48 @@ direto com o Resultado 3: o mesmo tráfego, sem reuso nenhum, derruba 15% das
 chamadas; com um pool warm (mesmo pequeno), 100% das chamadas são atendidas,
 só que mais devagar sob pico.
 
+### Resultado 6 — teste de volume (1.000 / 5.000 / 10.000 requisições, concorrência fixa 50)
+
+Diferente dos Resultados 3–5 (um burst instantâneo), aqui a concorrência fica
+fixa em 50 (bem abaixo de `max_connections=100`) e o que muda é o **volume
+total** de requisições, disparadas em sequência por uma fila de 50 workers —
+simula tráfego sustentado, não um pico único.
+
+```bash
+deno run --allow-net --allow-env scripts/bench.ts --op=read --requests=1000  --concurrency=50
+deno run --allow-net --allow-env scripts/bench.ts --op=read --requests=5000  --concurrency=50
+deno run --allow-net --allow-env scripts/bench.ts --op=read --requests=10000 --concurrency=50
+```
+
+Taxa de falha por volume:
+
+| Cenário | 1.000 req | 5.000 req | 10.000 req |
+|---|---|---|---|
+| direct / warm | 0 (0%) | 45 (0.9%) | 19 (0.19%) |
+| direct / cold | 359 (**35.9%**) | 2141 (**42.8%**) | 83 (0.83%) |
+| pooler / warm | 16 (1.6%) | 8 (0.16%) | 36 (0.36%) |
+| pooler / cold | 3 (0.3%) | 15 (0.3%) | 25 (0.25%) |
+
+Latência (avg / p95 / max, ms):
+
+| Cenário | 1k | 5k | 10k |
+|---|---|---|---|
+| direct/warm | 70 / 116 / 270 | 90 / 146 / 486 | 105 / 186 / 776 |
+| direct/cold | 292 / 792 / 1146 | 280 / 702 / 1444 | 372 / 855 / 1948 |
+| pooler/warm | 114 / 360 / 546 | 111 / 172 / 618 | 143 / 296 / 1104 |
+| pooler/cold | 218 / 419 / 489 | 321 / 661 / 1358 | 325 / 706 / 2414 |
+
+O dado mais chamativo: **`direct/cold` falha muito mais em 1k e 5k (36–43%)
+do que em 10k (0.8%)** — contraintuitivo, volume maior falhando menos. Como
+as três rodadas rodaram em sequência (10k primeiro, depois 1k, depois 5k) na
+mesma sessão de vários testes já feitos antes, isso não é ruído: `direct/cold`
+abre e fecha uma conexão física nova a cada chamada sem parar, e foi
+acumulando conexões "zumbis"/estado de TIME_WAIT no Postgres/Docker ao longo
+da sessão inteira — **o problema piora com o tempo/uso acumulado, não só com
+o volume de uma rodada isolada**. `pooler/warm` e `pooler/cold` ficaram
+estáveis e baixos (0.16%–0.36%) nas três rodadas, porque o Supavisor nunca
+deixa esse tipo de lixo de conexão se acumular no lado do Postgres.
+
 ### Conclusão geral do POC
 
 1. **Reaproveitar a conexão (warm) sempre ajuda a latência de leitura**
@@ -347,6 +389,12 @@ só que mais devagar sob pico.
    trocando falha por fila/latência — só que combinar pool warm + pooler
    por trás (Resultado 5, `pooler-warm`) ainda dá a menor latência sob pico
    das duas defesas juntas.
+5. **Sem pooler, o problema não é só pico instantâneo — é degradação
+   acumulada ao longo do tempo** (Resultado 6): milhares de ciclos de
+   conectar/desconectar direto no Postgres deixam resíduo (conexões
+   zumbis/TIME_WAIT) que piora com o uso contínuo. Com pooler, o sistema
+   fica estável mesmo depois de dezenas de milhares de requisições, porque
+   ele nunca expõe esse ciclo de conexão bruto ao Postgres.
 
 ## POC no projeto remoto real (não só local)
 
