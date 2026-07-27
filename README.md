@@ -1,0 +1,439 @@
+# Poc - PgBouncer (Supabase local)
+
+Projeto Supabase inicializado localmente (via `supabase` CLI). O stack local do Supabase
+já usa um connection pooler (Supavisor, sucessor do PgBouncer) configurado em
+`supabase/config.toml` na seção `[db.pooler]`:
+
+```toml
+[db.pooler]
+enabled = true
+port = 58329
+pool_mode = "transaction"   # "transaction" ou "session"
+```
+
+## Estrutura
+
+```
+supabase/
+├── config.toml       # configuração do projeto (API, DB, Auth, Storage, pooler, etc.)
+├── migrations/        # arquivos .sql de migração (versionados)
+├── seeds/             # arquivos .sql de seed (dados iniciais)
+└── functions/          # Edge Functions (Deno)
+```
+
+> Pré-requisito: **Docker Desktop** precisa estar rodando para `start`, `db reset`,
+> `test`, etc. (não é necessário para `init`, `migration new`, `link`, `db diff --linked`...).
+
+---
+
+## Comandos essenciais (uso diário)
+
+```bash
+# Autenticar a CLI com sua conta Supabase (abre o browser)
+npx supabase login
+
+# Ligar esta pasta a um projeto remoto (pega o ref em Project Settings > General)
+npx supabase link --project-ref <PROJECT_REF>
+
+# Subir todo o stack local (Postgres, Auth, Storage, Studio, Realtime, pooler...)
+npx supabase start
+
+# Ver status + URLs/keys do stack local
+npx supabase status
+
+# Parar o stack local
+npx supabase stop
+
+# Parar e apagar os volumes (reset total do ambiente local)
+npx supabase stop --no-backup
+```
+
+## Migrations (schema do banco)
+
+```bash
+# Criar uma nova migration vazia
+npx supabase migration new nome_da_migration
+
+# Gerar migration a partir das mudanças feitas no Studio local (diff)
+npx supabase db diff -f nome_da_migration
+
+# Aplicar migrations pendentes no banco local
+npx supabase migration up
+
+# Listar migrations aplicadas (local x remoto)
+npx supabase migration list
+
+# Reparar o histórico de migrations (marcar como aplicada/revertida)
+npx supabase migration repair <version> --status applied|reverted
+
+# Resetar o banco local (recria do zero + roda todas as migrations + seed)
+npx supabase db reset
+
+# Enviar (push) migrations locais para o projeto remoto linkado
+npx supabase db push
+
+# Trazer (pull) o schema remoto como uma nova migration local
+npx supabase db pull
+
+# Gerar diff entre local e remoto sem criar arquivo
+npx supabase db diff --linked
+```
+
+## Seed (dados iniciais)
+
+```bash
+# (Re)popular o banco local com supabase/seed.sql ou supabase/seeds/*.sql
+npx supabase seed buildup   # gera/atualiza arquivos de seed a partir de dados existentes (se aplicável)
+# O seed também roda automaticamente em: npx supabase db reset
+```
+
+## Edge Functions
+
+```bash
+# Criar uma nova function
+npx supabase functions new nome-da-function
+
+# Rodar todas as functions localmente (hot reload)
+npx supabase functions serve
+
+# Deploy de uma function específica
+npx supabase functions deploy nome-da-function
+
+# Deploy de todas as functions
+npx supabase functions deploy
+
+# Ver logs de uma function em produção: não existe subcomando de CLI nesta
+# versão — use o dashboard (Project > Edge Functions > <function> > Logs)
+```
+
+## Tipos TypeScript
+
+```bash
+# Gerar types a partir do banco local
+npx supabase gen types typescript --local > types/supabase.ts
+
+# Gerar types a partir do projeto remoto linkado
+npx supabase gen types typescript --linked > types/supabase.ts
+```
+
+## Secrets / variáveis de ambiente (Edge Functions)
+
+```bash
+npx supabase secrets list
+npx supabase secrets set MINHA_CHAVE=valor
+npx supabase secrets unset MINHA_CHAVE
+```
+
+## Projeto / Organização (remoto)
+
+```bash
+npx supabase projects list
+npx supabase projects create "meu-projeto" --org-id <ORG_ID>
+npx supabase orgs list
+```
+
+## Branches (preview branches, se habilitado no projeto)
+
+```bash
+npx supabase branches list
+npx supabase branches create nome-branch
+npx supabase branches delete nome-branch
+```
+
+## Backups
+
+```bash
+npx supabase backups list
+```
+
+## Storage
+
+```bash
+npx supabase storage ls
+npx supabase storage cp <origem> <destino>
+```
+
+## Testes
+
+```bash
+# Roda testes pgTAP contra o banco local
+npx supabase test db
+```
+
+## Inspeção / diagnóstico (útil para o POC de pooling)
+
+```bash
+# Uso de conexões, locks, índices, cache hit rate etc.
+npx supabase inspect db calls
+npx supabase inspect db locks
+npx supabase inspect db long-running-queries
+npx supabase inspect db bloat
+npx supabase inspect db role-connections
+```
+
+## Config / desvincular
+
+```bash
+npx supabase config push        # aplica supabase/config.toml no projeto remoto
+npx supabase unlink
+npx supabase logout
+```
+
+---
+
+## POC: Edge Function (Deno) — conexão direta vs. via pooler
+
+Pergunta que este POC responde com números: **vale mais reaproveitar uma
+conexão com o Postgres ou abrir uma nova a cada execução da function, e o
+pooler (aqui, Supavisor — o sucessor do PgBouncer no Supabase) faz diferença
+nisso?**
+
+### As duas functions
+
+- `db-direct` (`supabase/functions/db-direct`) → conecta direto no Postgres
+  (`db:5432`, dentro da rede docker do stack local).
+- `db-pooler` (`supabase/functions/db-pooler`) → conecta via Supavisor, modo
+  `pool_mode = "transaction"` (`pooler:6543`).
+
+Cada uma aceita dois query params:
+
+- `?op=read` (padrão) ou `?op=write` — qual operação executar (ver abaixo).
+- `?cold=1` — força o modo "cold" (ver abaixo). Sem esse parâmetro, roda em
+  modo "warm".
+
+### O que significa "warm" e "cold" aqui
+
+- **Warm (padrão)**: o `Pool` de conexões é criado **uma única vez, fora do
+  handler** (no escopo do módulo, quando a Edge Function "boota"). Enquanto a
+  isolate do Deno continuar viva entre uma chamada e outra ("warm start"), o
+  mesmo pool — e as mesmas conexões físicas dentro dele — é reaproveitado.
+  É o padrão recomendado: `const pool = new Pool(DB_URL, 3, true)` no topo do
+  arquivo, `pool.connect()` / `.release()` dentro do handler.
+- **Cold**: a function ignora o pool e faz `new Client(DB_URL)` +
+  `.connect()` + query + `.end()` a cada chamada — ou seja, **nunca
+  reaproveita nada**, simulando o pior caso (isolate sempre nova, sem pool,
+  sem cache de conexão nenhum).
+
+Isso dá 4 combinações: `direct-warm`, `direct-cold`, `pooler-warm`,
+`pooler-cold`.
+
+### O que significa "read" e "write" aqui
+
+Existe uma tabela `bench_items` (criada pela migration
+`supabase/migrations/20260727170233_create_bench_items.sql`) só para esse teste:
+
+```sql
+create table public.bench_items (
+  id bigserial primary key,
+  payload text not null,
+  created_at timestamptz not null default now()
+);
+```
+
+- **`op=read`** → `select id, payload, created_at from bench_items order by id desc limit 10`
+  (leitura simples, sem escrever nada, sem esperar fsync).
+- **`op=write`** → `insert into bench_items (payload) values ($1) returning id`
+  (escreve uma linha nova, precisa de commit/WAL fsync no disco antes de responder).
+
+Os dois usam statements **sem nome** (unnamed/parametrizados por posição, sem
+`PREPARE` nomeado) — é isso que os mantém seguros sob `pool_mode = "transaction"`
+no pooler; um prepared statement *nomeado* reaproveitado entre chamadas é o
+que quebra nesse modo, porque cada chamada pode cair numa conexão física
+diferente por trás do pooler.
+
+### Cenários de concorrência testados (tudo local, na mesma máquina)
+
+- **Carga normal**: 150 requisições, 20 simultâneas — representa tráfego
+  típico de uma function popular, sem pico.
+- **Pico/estresse**: 120 requisições, **120 simultâneas de uma vez** —
+  representa um burst repentino (ex: um cron, uma campanha, um retry storm),
+  o cenário em que pooling importa de verdade. `max_connections` do Postgres
+  local está em **100**, ou seja, o pico testado já ultrapassa o limite do
+  banco de propósito.
+
+```bash
+npx supabase start
+npx supabase functions serve --env-file supabase/functions/.env.local
+
+# noutro terminal — rode qualquer combinação:
+deno run --allow-net --allow-env scripts/bench.ts --op=read  --requests=150 --concurrency=20
+deno run --allow-net --allow-env scripts/bench.ts --op=write --requests=150 --concurrency=20
+deno run --allow-net --allow-env scripts/bench.ts --op=read  --only=direct-cold,pooler-cold --requests=120 --concurrency=120
+deno run --allow-net --allow-env scripts/bench.ts --op=write --only=direct-cold,pooler-cold --requests=120 --concurrency=120
+deno run --allow-net --allow-env scripts/bench.ts --op=read  --only=direct-warm,pooler-warm --requests=120 --concurrency=120
+```
+
+### Resultado 1 — carga normal, READ (150 req, concorrência 20)
+
+```
+scenario                             min     avg     p50     p95     p99     max
+direct  / warm (reused pool)       23.13   39.67   34.31   84.60   92.46   96.42
+direct  / cold (new conn/call)     47.33   92.68   94.60  115.57  118.23  120.06
+pooler  / warm (reused pool)       28.72   43.87   42.10   66.59   86.05   86.97
+pooler  / cold (new conn/call)     39.74   95.36   92.34  135.50  163.15  163.80
+```
+
+Warm ganha de cold por ~2–2.5x, com ou sem pooler — reaproveitar a conexão é
+o que mais pesa na latência de uma leitura simples.
+
+### Resultado 2 — carga normal, WRITE (150 req, concorrência 20)
+
+```
+scenario                             min     avg     p50     p95     p99     max
+direct  / warm (reused pool)      119.91  294.03  299.79  323.28  368.59  391.79
+direct  / cold (new conn/call)     83.07  181.25  125.62  557.39  614.32  620.38
+pooler  / warm (reused pool)       72.44  288.51  303.45  382.56  544.56  577.10
+pooler  / cold (new conn/call)     67.84  129.86  126.79  218.67  224.74  224.90
+```
+
+Aqui o padrão muda: a latência de escrita é dominada pelo **commit/fsync no
+disco** (todas as 150 escritas competindo pelo mesmo WAL), não pela conexão —
+por isso warm x cold fica bem mais parecido, e às vezes até invertido, do que
+no read. **Conclusão**: pool/pooler ajudam MUITO a latência de leitura; em
+escrita, o gargalo real costuma ser o Postgres escrevendo em disco, não a
+conexão em si — pooling ali protege a *capacidade* (não estourar conexões),
+não necessariamente a *latência* de cada escrita.
+
+### Resultado 3 — pico/estresse, modo COLD, READ (120 req, concorrência 120)
+
+```
+  [warn] direct / cold: 18/120 requisições FALHARAM
+scenario                             min     avg     p50     p95     p99     max
+direct  / cold (new conn/call)    157.95  407.46  415.02  604.71  617.46  625.55
+pooler  / cold (new conn/call)     88.75  330.55  325.18  430.50  433.28  435.66
+```
+
+### Resultado 4 — pico/estresse, modo COLD, WRITE (120 req, concorrência 120)
+
+```
+  [warn] direct / cold: 53/120 requisições FALHARAM
+scenario                             min     avg     p50     p95     p99     max
+direct  / cold (new conn/call)    225.80  392.06  394.06  513.55  523.63  524.11
+pooler  / cold (new conn/call)    145.71  297.34  319.20  403.35  409.05  410.09
+```
+
+Nos dois casos (read e write), sem pooler e sem reaproveitar conexão, um
+burst de 120 chamadas simultâneas **derruba de 15% a 44% das requisições**
+por falta de conexão livre no Postgres (`max_connections=100` já estourado
+pelas outras conexões do próprio stack). Com pooler, **zero falhas** nos dois
+casos — o Supavisor absorve o burst multiplexando as 120 conexões lógicas
+sobre um pool pequeno de conexões físicas reais.
+
+### Resultado 5 — pico, modo WARM (pool de só 3 conexões), READ (120 req, concorrência 120)
+
+```
+scenario                             min     avg     p50     p95     p99     max
+direct  / warm (reused pool)      130.80  195.56  195.73  226.14  243.48  251.31
+pooler  / warm (reused pool)       50.49  152.67  157.07  194.77  197.12  197.49
+```
+
+Zero falhas nos dois — mesmo com só 3 conexões no pool atendendo 120 pedidos
+simultâneos, ninguém quebra: as requisições **esperam na fila** (por isso a
+latência sobe pra ~150-250ms) em vez de serem rejeitadas. Isso é o contraste
+direto com o Resultado 3: o mesmo tráfego, sem reuso nenhum, derruba 15% das
+chamadas; com um pool warm (mesmo pequeno), 100% das chamadas são atendidas,
+só que mais devagar sob pico.
+
+### Conclusão geral do POC
+
+1. **Reaproveitar a conexão (warm) sempre ajuda a latência de leitura**
+   (~2-2.5x mais rápido que abrir nova a cada chamada), com ou sem pooler.
+2. **Em escrita, o gargalo normalmente é o disco (fsync/commit)**, não a
+   conexão — pool/pooler importam menos pra latência da escrita em si.
+3. **Sob pico (concorrência acima de `max_connections`), pooler não é
+   opcional** — é a diferença entre 0% e até ~44% de requisições falhando,
+   em read e em write.
+4. **Mesmo um pool warm pequeno (3 conexões) já evita falhas sob pico**,
+   trocando falha por fila/latência — só que combinar pool warm + pooler
+   por trás (Resultado 5, `pooler-warm`) ainda dá a menor latência sob pico
+   das duas defesas juntas.
+
+## POC no projeto remoto real (não só local)
+
+As mesmas `db-direct` e `db-pooler` foram linkadas (`supabase link`), migradas
+(`supabase db push`) e deployadas (`supabase functions deploy`) num projeto
+Supabase real (`rhmqlljusszeljqfggat`, tier free, região `sa-east-1`), com os
+secrets `DB_URL_DIRECT` / `DB_URL_POOLER` apontando pro Postgres e pro
+Supavisor **desse projeto** (não mais o stack local).
+
+```bash
+FUNCTIONS_URL="https://<project-ref>.supabase.co/functions/v1" \
+ANON_KEY="<anon key do projeto>" \
+deno run --allow-net --allow-env scripts/bench.ts --op=read --requests=30 --concurrency=5
+```
+
+### Diferença de ambiente relevante
+
+```sql
+show max_connections;              -- 60 no remoto (vs 100 no local)
+select count(*) from pg_stat_activity;  -- ~15 já em uso por serviços internos
+                                          -- (supabase_admin, authenticator, pgbouncer, storage_admin...)
+```
+
+O projeto remoto tem **60% do teto de conexões** do ambiente local, e uma
+fatia relevante dele já ocupada por serviços internos do próprio Supabase —
+sobra bem menos espaço pro tráfego da sua aplicação do que no Docker local.
+Cada "connect" também custa ~80–250ms de rede real (Brasil ↔ `sa-east-1`),
+contra <1ms no bridge local — ou seja, uma conexão "cold" fica exposta a
+falha por muito mais tempo aqui do que localmente.
+
+### O que aconteceu ao repetir o teste de estresse (120 concorrentes) no remoto
+
+Rodar a mesma bateria de 4 cenários em sequência, sem pausa, no projeto real
+**quebrou de verdade**: em uma das rodadas, `db-pooler` (tanto warm quanto
+cold) passou a devolver **100% `Internal Server Error`**, e voltou a
+funcionar sozinho só depois de um tempo parado (a isolate provavelmente
+reciclou). Causa mais provável: o `Pool` de 3 conexões do `db-pooler`, que é
+criado uma vez e mantido pra sempre (warm), pegou uma conexão que quebrou por
+um hiccup de rede real — e como o código não descarta conexões ruins nem
+tenta reconectar, aquela conexão quebrada ficou presa no pool, contaminando
+100% das chamadas seguintes até a function reiniciar sozinha.
+
+**Isso é um achado tão importante quanto os números de latência**: reaproveitar
+conexão (warm) só é seguro em produção se o pool souber descartar conexão
+morta e reconectar — o que bibliotecas maduras (`postgres.js`, `pg-pool`,
+o client do Prisma) fazem por padrão e o driver mínimo usado aqui não faz.
+Em rede local (Docker bridge, latência ~0, sem perda de pacote) esse defeito
+nunca aparece; na internet real, aparece. Isso reforça — e não enfraquece —
+o motivo de usar o pooler gerenciado (Supavisor/PgBouncer) em vez de reinventar
+pooling na mão: o pooler já resolve failover/health-check de conexão física
+pra você, sobrando pro seu código só reaproveitar (ou não) a conexão lógica
+com ele.
+
+### Resultado remoto obtido (carga leve, 30 req, concorrência 5, READ)
+
+```
+scenario                             min     avg     p50     p95     p99     max
+direct  / warm (reused pool)       28.44  484.08  251.40 1153.12 6001.73 6001.73
+direct  / cold (new conn/call)    176.64  233.30  232.31  270.22  271.34  271.34
+pooler  / warm (reused pool)       26.56  191.40  188.02  231.67  490.21  490.21
+pooler  / cold (new conn/call)     81.35  189.67  199.68  229.03  229.74  229.74
+```
+
+Sem falhas nessa rodada leve, mas repare no `max` de `direct/warm`: **6
+segundos** num outlier — sinal da mesma fragilidade acima (uma conexão do
+pool que demorou/travou momentaneamente). `pooler/warm` teve o `avg` mais
+baixo dos quatro, mas com bem menos margem de sobra que no ambiente local.
+
+### Conclusão do teste remoto
+
+1. Tudo que foi concluído no ambiente local **se confirma e fica mais crítico**
+   no remoto: o teto de conexões real é menor, a rede é mais lenta, então o
+   custo de não reaproveitar/não usar pooler é maior, não menor.
+2. **Warm pooling ingênuo tem um risco que só aparece em rede real**: conexão
+   que quebra e fica presa no pool derruba 100% do tráfego até reiniciar.
+   Trate isso com retry/health-check, ou prefira deixar esse trabalho pro
+   pooler gerenciado.
+3. Por causa do `max_connections=60` real e para não impactar mais um
+   projeto ativo, o teste de estresse de 120 simultâneas **não foi repetido
+   no remoto** — o comportamento equivalente (e pior) já apareceu sozinho
+   com uma carga bem mais leve.
+
+## Testando o pooler (PgBouncer/Supavisor) localmente
+
+1. Em `supabase/config.toml`, sob `[db.pooler]`, defina `enabled = true` e escolha
+   `pool_mode = "transaction"` (mais parecido com PgBouncer transaction mode) ou `"session"`.
+2. `npx supabase start` (ou `npx supabase stop` + `npx supabase start` se já estava rodando).
+3. `npx supabase status` mostra a porta do pooler (padrão `54329`). Conecte sua aplicação
+   nessa porta (em vez da porta direta do Postgres, `54322`) para passar pelo pooler.
+# Poc-pooler

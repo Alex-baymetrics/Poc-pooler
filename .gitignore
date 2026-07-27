@@ -1,0 +1,13 @@
+# Supabase CLI local/cache state (project refs, tokens, generated during `start`/`link`)
+supabase/.temp
+supabase/.branches
+
+# Env files - never commit real credentials, even local-dev defaults
+.env
+.env.*
+!.env.example
+!supabase/functions/.env.example
+
+# OS / editor
+.DS_Store
+Thumbs.db
