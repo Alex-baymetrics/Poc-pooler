@@ -484,4 +484,230 @@ baixo dos quatro, mas com bem menos margem de sobra que no ambiente local.
 2. `npx supabase start` (ou `npx supabase stop` + `npx supabase start` se já estava rodando).
 3. `npx supabase status` mostra a porta do pooler (padrão `54329`). Conecte sua aplicação
    nessa porta (em vez da porta direta do Postgres, `54322`) para passar pelo pooler.
+
+---
+
+## POC 2 (branch `poc-manual-query-vs-supabase-client`): SQL manual vs Drizzle ORM vs cliente Supabase
+
+Pergunta que este POC responde: **escrever a query manualmente (SQL cru, direto
+no Postgres via pooler) é mais performático do que usar o cliente Supabase
+(`supabase-js`, que fala com o PostgREST via HTTP)? E onde entra um ORM tipado
+como o Drizzle nessa comparação?**
+
+Esta branch usa a `main` (POC 1, direto-vs-pooler) como base e reaproveita a
+mesma tabela `bench_items`, os mesmos dois `op` (`read`/`write`) e os mesmos
+secrets (`DB_URL_POOLER`) já configurados no POC 1 — só troca a variável em
+teste: não é mais "conexão direta vs pooler", é "**como a query é feita**"
+com a conexão já passando pelo pooler nos dois casos que falam SQL direto.
+
+### As quatro functions
+
+- `qc-manual` (`supabase/functions/qc-manual`) → SQL cru, parametrizado
+  (`select ... from bench_items ...` / `insert into bench_items ...`), via
+  `jsr:@db/postgres`, pool aberto uma vez (warm), roteado por
+  [Hono](https://hono.dev/). Conecta em `DB_URL_POOLER`, o mesmo secret do
+  `db-pooler` do POC 1.
+- `qc-manual-pgjs` (`supabase/functions/qc-manual-pgjs`) → **exatamente o mesmo
+  SQL escrito à mão**, mas rodando no `postgres.js` — o mesmo driver que o
+  Drizzle usa por baixo. Essa function não existia no plano original; ela foi
+  criada no meio do POC, depois que ficou claro que `qc-manual` vs `qc-drizzle`
+  não estava comparando "SQL manual vs ORM", e sim **dois drivers diferentes**
+  (ver "A armadilha do driver" abaixo). Com ela, `qc-manual-pgjs` vs
+  `qc-drizzle` isola só o custo do query builder, e `qc-manual-pgjs` vs
+  `qc-supabase-client` responde a pergunta real do POC.
+- `qc-drizzle` (`supabase/functions/qc-drizzle`) → mesma conexão via pooler,
+  mas a query é gerada pelo [Drizzle ORM](https://orm.drizzle.team/)
+  (`drizzle-orm/postgres-js` + driver `postgres` / postgres.js), com
+  `prepare: false` — obrigatório sob `pool_mode = "transaction"`, pelo mesmo
+  motivo documentado no POC 1 (statement nomeado não sobrevive trocar de
+  conexão física por trás do pooler).
+- `qc-supabase-client` (`supabase/functions/qc-supabase-client`) → nenhum SQL
+  escrito à mão e nenhuma conexão Postgres direta: usa `@supabase/supabase-js`
+  falando com o **PostgREST** por HTTP (`SUPABASE_URL` +
+  `SUPABASE_SERVICE_ROLE_KEY`, injetados automaticamente em toda Edge
+  Function, local e remoto — não precisou configurar secret novo).
+
+> Uma migration nova (`20260728163538_grant_bench_items_service_role.sql`) foi
+> necessária: este stack não expõe tabelas novas à Data API automaticamente,
+> então `qc-supabase-client` respondia `permission denied for table
+> bench_items`. Ela só dá `grant` pro `service_role` — não mexe em RLS nem
+> libera nada pro `anon`.
+
+Todas devolvem `{ mode, op, queryMs, totalMs, timestamp }`, onde `queryMs` é
+medido **dentro da function** (só o tempo da query/chamada, sem o round-trip
+HTTP do benchmark) e `totalMs` inclui overhead da própria function.
+
+### Como rodar
+
+```bash
+npx supabase start
+npx supabase functions serve --env-file supabase/functions/.env.local
+
+# noutro terminal
+deno run --allow-net --allow-env scripts/bench-query-methods.ts --op=read  --requests=150 --concurrency=20 --warmup=30
+deno run --allow-net --allow-env scripts/bench-query-methods.ts --op=write --requests=150 --concurrency=20 --warmup=30
+
+# isola o driver, sem Hono/edge runtime/HTTP no meio (roda contra o pooler local)
+deno run --allow-net --allow-env scripts/driver-microbench.ts --iterations=30
+```
+
+Remoto (mesmo projeto linkado do POC 1, `DB_URL_POOLER` já configurado como
+secret lá):
+
+```bash
+npx supabase db push   # aplica o grant do service_role em bench_items
+npx supabase functions deploy qc-manual qc-manual-pgjs qc-drizzle qc-supabase-client
+
+FUNCTIONS_URL="https://<project-ref>.supabase.co/functions/v1" \
+ANON_KEY="<anon key do projeto>" \
+deno run --allow-net --allow-env scripts/bench-query-methods.ts --op=read --requests=30 --concurrency=5
+```
+
+O parâmetro `--warmup=N` dispara (e descarta) N requisições por cenário antes
+de medir, pra que boot da isolate e abertura da primeira conexão não entrem
+nos números. Sem ele os resultados ficam dominados por outliers de cold start
+(`min` de 4ms convivendo com `avg` de 48ms no mesmo cenário).
+
+### A armadilha do driver (o achado principal deste POC)
+
+A primeira rodada dizia: "SQL manual ganha fácil na leitura (~6ms vs ~31ms) mas
+**perde feio na escrita** (~48ms vs ~17ms do cliente Supabase)". A explicação
+óbvia seria a do POC 1 — escrita é dominada por fsync/WAL. **Estava errado.**
+
+O que denunciou: a escrita do `qc-manual` custava ~46ms **constantes** em
+ambientes completamente diferentes — Docker num volume Windows *e* Postgres
+gerenciado em `sa-east-1`. Custo idêntico em discos tão diferentes não é disco.
+
+Medindo o mesmo insert em cada camada:
+
+| onde | latência do insert |
+|---|---|
+| `psql` direto no container | **1.7ms** |
+| `@db/postgres`, script no host (warm) | ~2.9ms |
+| `postgres.js` dentro da Edge Function | ~6ms |
+| `@db/postgres` dentro da Edge Function | **~47ms** |
+
+Isolando a variável dentro da própria function (params `?diag=` no `qc-manual`,
+que existem só pra reproduzir isto):
+
+| query | queryMs |
+|---|---|
+| read **sem** parâmetro | ~1.8 |
+| read **com** `$1` | **~45** |
+| write **sem** parâmetro (valor inline) | ~2.5 |
+| write **com** `$1` | **~47** |
+
+Ou seja: **não tem nada a ver com escrita, disco ou pooling. Qualquer query com
+parâmetro ligado (`$1`) paga ~45ms fixos no `jsr:@db/postgres` dentro do
+runtime das Edge Functions.** O benchmark só parecia "escrita lenta" porque,
+por coincidência, o `read` do teste não usava parâmetro e o `write` usava.
+
+Esse ~40-45ms fixo, insensível ao ambiente, é a assinatura clássica do
+**algoritmo de Nagle brigando com o delayed ACK do TCP** (timer de 40ms) num
+protocolo que manda várias mensagens por round trip — o extended query protocol
+(Parse/Bind/Execute/Sync) quando o socket não tem `TCP_NODELAY`. O `postgres.js`
+não sofre disso no mesmo runtime. (O *quê* está medido e é reprodutível; o
+*porquê* é a explicação mais consistente com a assinatura, não algo que este
+POC provou lendo o socket.)
+
+**Lição prática**: um POC que compara "abordagens" pode estar comparando
+bibliotecas sem querer. Só dá pra atribuir a diferença ao SQL manual depois de
+igualar o driver dos dois lados — que foi exatamente pra isso que o
+`qc-manual-pgjs` nasceu.
+
+### Resultado local (150 req, concorrência 20, warmup 30)
+
+`queryMs` medido dentro da function (sem o round trip HTTP do benchmark).
+O **p50 é a coluna mais confiável** aqui — a média ainda sofre com reciclagem
+de isolate.
+
+**READ**
+
+| cenário | min | avg | **p50** | p95 | max |
+|---|---|---|---|---|---|
+| manual SQL (`@db/postgres`) | 1.61 | 5.62 | **4.93** | 11.33 | 20.58 |
+| manual SQL (`postgres.js`) | 1.90 | 14.16 | **5.94** | 67.63 | 134.03 |
+| drizzle ORM (`postgres.js`) | 4.34 | 11.50 | **9.76** | 20.94 | 58.84 |
+| supabase-client (PostgREST) | 4.41 | 10.54 | **9.75** | 20.83 | 28.68 |
+
+**WRITE**
+
+| cenário | min | avg | **p50** | p95 | max |
+|---|---|---|---|---|---|
+| manual SQL (`@db/postgres`) | 42.94 | 48.07 | **48.00** | 52.92 | 56.31 |
+| manual SQL (`postgres.js`) | 5.91 | 12.57 | **11.64** | 19.10 | 38.43 |
+| drizzle ORM (`postgres.js`) | 5.70 | 14.92 | **13.04** | 28.44 | 46.34 |
+| supabase-client (PostgREST) | 5.10 | 10.39 | **9.69** | 18.82 | 26.94 |
+
+Lendo com o driver já corrigido (linha `postgres.js`):
+
+- **Leitura**: SQL manual ~5.9ms vs cliente Supabase ~9.8ms → manual é ~1.7x
+  mais rápido. Real, mas é uma diferença de **~4ms**.
+- **Escrita**: SQL manual ~11.6ms vs cliente Supabase ~9.7ms → **o cliente
+  Supabase empata ou ganha**. Escrever a query na mão não deu vantagem nenhuma.
+- **Custo do ORM**: Drizzle vs SQL manual *no mesmo driver* → +3.8ms na leitura,
+  +1.4ms na escrita. O query builder cobra pouco.
+- E o efeito que domina tudo (os ~45ms da armadilha do driver) é **10x maior
+  que qualquer diferença entre manual, ORM e cliente Supabase**.
+
+### Resultado remoto (projeto real `rhmqlljusszeljqfggat`, sa-east-1, 30 req, concorrência 5)
+
+Carga leve de propósito, como no POC 1 (o projeto é real, `max_connections=60`).
+
+**READ** (`queryMs`, dentro da function)
+
+| cenário | min | avg | p50 | p95 | max |
+|---|---|---|---|---|---|
+| manual SQL (`@db/postgres`) | 4.10 | 6.07 | 5.10 | 8.28 | 18.42 |
+| drizzle ORM (`postgres.js`) | 33.97 | 48.50 | 45.78 | 67.85 | 72.27 |
+| supabase-client (PostgREST) | 59.94 | 121.17 | 80.59 | 327.40 | 475.66 |
+
+**WRITE** (`queryMs`, dentro da function)
+
+| cenário | min | avg | p50 | p95 | max |
+|---|---|---|---|---|---|
+| manual SQL (`@db/postgres`) | 44.58 | 47.84 | 46.66 | 51.11 | 52.31 |
+| drizzle ORM (`postgres.js`) | 12.73 | 50.19 | 57.92 | 65.91 | 68.34 |
+| supabase-client (PostgREST) | 44.99 | 91.88 | 86.00 | 142.30 | 153.05 |
+
+Latência ponta a ponta vista pelo cliente (inclui Brasil ↔ `sa-east-1`), READ:
+manual 215.92 avg / drizzle 197.48 / supabase-client 281.61. WRITE: manual
+256.04 / drizzle 205.60 / supabase-client 268.76.
+
+Dois pontos do remoto:
+
+1. **A armadilha do driver se reproduz igualzinha no remoto**: `qc-manual` com
+   `$1` = 47.84ms avg, praticamente o mesmo 48.07ms do local. Confirma que não
+   é disco nem rede — é o caminho do parâmetro no driver.
+2. **O cliente Supabase piora bem mais no remoto** (80-86ms p50 vs ~9.7ms
+   local). Faz sentido: ali ele é um salto HTTP de verdade até o PostgREST, não
+   um container ao lado. Onde localmente ele empatava com o SQL manual, no
+   ambiente real ele fica claramente atrás.
+
+> ⚠️ Lacuna conhecida: o `qc-manual-pgjs` (a linha de base justa) **ainda não
+> foi medido no remoto** — o token da CLI do Supabase expirou antes do deploy.
+> Falta rodar `npx supabase functions deploy qc-manual-pgjs` e repetir o
+> benchmark remoto pra fechar essa célula da tabela.
+
+### Conclusão do POC 2
+
+1. **Escrever a query na mão não é automaticamente mais rápido.** Com o driver
+   igualado, ganha ~4ms na leitura e **perde** na escrita pro cliente Supabase
+   no ambiente local. A vantagem existe, mas é pequena.
+2. **No ambiente remoto a conta muda a favor da conexão direta**, porque aí o
+   cliente Supabase paga um salto HTTP real até o PostgREST (~80ms p50 contra
+   ~5ms do SQL manual). Se latência de leitura é crítica e o volume é alto,
+   conexão direta via pooler vale; para CRUD comum, a diferença raramente
+   justifica abrir mão de RLS, PostgREST e tipos automáticos.
+3. **Drizzle custa quase nada** (+1.4 a +3.8ms sobre SQL manual no mesmo
+   driver). Tipagem e segurança contra SQL injection saem praticamente de graça
+   — não é aí que está o gargalo.
+4. **A escolha do driver importou mais do que manual vs ORM vs cliente
+   Supabase, por uma ordem de grandeza.** Antes de otimizar *como você escreve*
+   a query, meça *por onde ela sai*. E desconfie de qualquer custo que não muda
+   quando o ambiente muda — isso não é o banco, é o transporte.
+5. Metodologicamente: o resultado da primeira rodada era **plausível e errado**
+   (dava até pra justificar com o achado de fsync do POC 1). O que salvou foi
+   estranhar um número *constante demais* e ir medindo camada por camada até o
+   `psql`.
 # Poc-pooler
