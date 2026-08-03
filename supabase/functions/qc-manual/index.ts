@@ -60,4 +60,12 @@ app.get("/qc-manual", async (c) => {
   }
 });
 
+// Without this, a failure comes back as Hono's generic "Internal Server
+// Error" with no body — which is exactly what made the first remote attempt
+// undiagnosable (see README, POC 2 / "Por que não tem número remoto aqui").
+app.onError((err, c) => {
+  console.error(`[qc-manual] ${err.name}: ${err.message}`);
+  return jsonResponse({ mode: "manual", error: `${err.name}: ${err.message}` }, 500);
+});
+
 Deno.serve(app.fetch);

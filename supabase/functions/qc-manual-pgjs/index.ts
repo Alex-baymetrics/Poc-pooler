@@ -45,4 +45,11 @@ app.get("/qc-manual-pgjs", async (c) => {
   return jsonResponse(result);
 });
 
+// See qc-manual: surfaces the driver's real message so a remote 500 is
+// diagnosable instead of an opaque "Internal Server Error".
+app.onError((err, c) => {
+  console.error(`[qc-manual-pgjs] ${err.name}: ${err.message}`);
+  return jsonResponse({ mode: "manual-pgjs", error: `${err.name}: ${err.message}` }, 500);
+});
+
 Deno.serve(app.fetch);

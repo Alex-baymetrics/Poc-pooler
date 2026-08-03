@@ -551,17 +551,24 @@ deno run --allow-net --allow-env scripts/bench-query-methods.ts --op=write --req
 deno run --allow-net --allow-env scripts/driver-microbench.ts --iterations=30
 ```
 
-Remoto (mesmo projeto linkado do POC 1, `DB_URL_POOLER` já configurado como
-secret lá):
+Contra um projeto remoto, **um cenário por vez e com pausa entre eles** — rodar
+os quatro emendados esgota o pooler e contamina os números (ver "Resultado
+remoto"):
 
 ```bash
-npx supabase db push   # aplica o grant do service_role em bench_items
-npx supabase functions deploy qc-manual qc-manual-pgjs qc-drizzle qc-supabase-client
+export FUNCTIONS_URL="https://<project-ref>.supabase.co/functions/v1"
+export ANON_KEY="<anon key do projeto>"
 
-FUNCTIONS_URL="https://<project-ref>.supabase.co/functions/v1" \
-ANON_KEY="<anon key do projeto>" \
-deno run --allow-net --allow-env scripts/bench-query-methods.ts --op=read --requests=30 --concurrency=5
+DEBUG=1 deno run --allow-net --allow-env scripts/bench-query-methods.ts \
+  --op=read --only=manual --requests=60 --concurrency=10 --warmup=15
 ```
+
+`DEBUG=1` imprime o corpo dos erros — com o `app.onError` das functions, é assim
+que a mensagem real do driver aparece em vez de um 500 mudo.
+
+Há **duas** baterias de números aqui: a local (logo abaixo) e a remota (seção
+"Resultado remoto", mais adiante). Elas **discordam entre si** — e é justamente
+a discordância que traz a conclusão mais útil deste POC.
 
 O parâmetro `--warmup=N` dispara (e descarta) N requisições por cenário antes
 de medir, pra que boot da isolate e abertura da primeira conexão não entrem
@@ -610,6 +617,16 @@ não sofre disso no mesmo runtime. (O *quê* está medido e é reprodutível; o
 *porquê* é a explicação mais consistente com a assinatura, não algo que este
 POC provou lendo o socket.)
 
+> **Atualização depois do teste remoto** (ver "Resultado remoto" abaixo): o
+> mesmo `?diag=` rodado contra um banco a ~175ms de distância mostrou que esses
+> ~45ms locais são só a *parte visível* do custo. No remoto, `read` sem
+> parâmetro custa **175ms** (1 round trip) e `read` **com** `$1` custa
+> **389ms** — um delta de ~214ms, não de 45ms. Ou seja, a query parametrizada
+> paga **um round trip extra E o stall de ~40ms**: `2 × RTT + 40ms` explica
+> tanto o número local (2 × ~0 + 40 ≈ 45ms) quanto o remoto (2 × 175 + 40 ≈
+> 390ms). O ambiente local só conseguia enxergar a metade do fenômeno que não
+> depende de rede.
+
 **Lição prática**: um POC que compara "abordagens" pode estar comparando
 bibliotecas sem querer. Só dá pra atribuir a diferença ao SQL manual depois de
 igualar o driver dos dois lados — que foi exatamente pra isso que o
@@ -650,64 +667,175 @@ Lendo com o driver já corrigido (linha `postgres.js`):
 - E o efeito que domina tudo (os ~45ms da armadilha do driver) é **10x maior
   que qualquer diferença entre manual, ORM e cliente Supabase**.
 
-### Resultado remoto (projeto real `rhmqlljusszeljqfggat`, sa-east-1, 30 req, concorrência 5)
+### Resultado remoto (projeto real, e o resultado se inverte)
 
-Carga leve de propósito, como no POC 1 (o projeto é real, `max_connections=60`).
+A primeira tentativa de rodar o POC 2 no remoto não produziu número utilizável
+(500s opacos e números bimodais). Ela foi refeita num projeto novo, com duas
+correções de método que resolveram os dois problemas:
 
-**READ** (`queryMs`, dentro da function)
+- **`app.onError` nas três functions de conexão direta**, expondo a mensagem
+  real do driver. Era a peça que faltava: o 500 era `Internal Server Error` do
+  Hono e a causa nunca chegava ao benchmark.
+- **Um cenário por vez, com pausa de 12s, e cada configuração repetida 3x.**
+  Nessa disciplina os p50 passaram a repetir dentro de **±3ms** entre rodadas —
+  a bimodalidade da tentativa anterior era efeito de rodar tudo emendado.
 
-| cenário | min | avg | p50 | p95 | max |
-|---|---|---|---|---|---|
-| manual SQL (`@db/postgres`) | 4.10 | 6.07 | 5.10 | 8.28 | 18.42 |
-| drizzle ORM (`postgres.js`) | 33.97 | 48.50 | 45.78 | 67.85 | 72.27 |
-| supabase-client (PostgREST) | 59.94 | 121.17 | 80.59 | 327.40 | 475.66 |
+#### O ambiente (e a variável que ninguém tinha olhado)
 
-**WRITE** (`queryMs`, dentro da function)
+```
+projeto           keqtsoizhlfbmpvbtalf, free tier, Postgres 17.6
+região do banco   us-west-2  (Oregon)
+região da function sa-east-1 (São Paulo)  ← header x-sb-edge-region
+max_connections   60, com 17 já em uso por serviços internos
+```
 
-| cenário | min | avg | p50 | p95 | max |
-|---|---|---|---|---|---|
-| manual SQL (`@db/postgres`) | 44.58 | 47.84 | 46.66 | 51.11 | 52.31 |
-| drizzle ORM (`postgres.js`) | 12.73 | 50.19 | 57.92 | 65.91 | 68.34 |
-| supabase-client (PostgREST) | 44.99 | 91.88 | 86.00 | 142.30 | 153.05 |
+O detalhe que decide tudo: **a Edge Function não roda junto do banco.** Ela roda
+no edge mais perto de quem chama (São Paulo), e o banco ficou na região padrão
+(Oregon). Cada ida-e-volta entre function e Postgres custa **~175ms**. No POC 1
+isso não aparecia porque projeto e banco estavam na mesma região; no ambiente
+local o RTT é ~0ms.
 
-Latência ponta a ponta vista pelo cliente (inclui Brasil ↔ `sa-east-1`), READ:
-manual 215.92 avg / drizzle 197.48 / supabase-client 281.61. WRITE: manual
-256.04 / drizzle 205.60 / supabase-client 268.76.
+Isso não é um cenário artificial: criar o projeto aceitando a região padrão,
+estando no Brasil, é exatamente o que acontece por acidente.
 
-Dois pontos do remoto:
+#### Resultado remoto (60 req, concorrência 10, warmup 15, 3 rodadas)
 
-1. **A armadilha do driver se reproduz igualzinha no remoto**: `qc-manual` com
-   `$1` = 47.84ms avg, praticamente o mesmo 48.07ms do local. Confirma que não
-   é disco nem rede — é o caminho do parâmetro no driver.
-2. **O cliente Supabase piora bem mais no remoto** (80-86ms p50 vs ~9.7ms
-   local). Faz sentido: ali ele é um salto HTTP de verdade até o PostgREST, não
-   um container ao lado. Onde localmente ele empatava com o SQL manual, no
-   ambiente real ele fica claramente atrás.
+`queryMs` medido dentro da function — **não inclui** a viagem do benchmark até
+São Paulo. p50 de cada uma das 3 rodadas, lado a lado:
 
-> ⚠️ Lacuna conhecida: o `qc-manual-pgjs` (a linha de base justa) **ainda não
-> foi medido no remoto** — o token da CLI do Supabase expirou antes do deploy.
-> Falta rodar `npx supabase functions deploy qc-manual-pgjs` e repetir o
-> benchmark remoto pra fechar essa célula da tabela.
+**READ**
+
+| cenário | p50 rodada 1 · 2 · 3 | falhas (de 60 cada) |
+|---|---|---|
+| manual SQL (`@db/postgres`) | **175.9 · 176.1 · 176.1** | 0 · 0 · 0 |
+| manual SQL (`postgres.js`) | 1067 · 1068 · 1066 | 13 · 30 · 14 |
+| drizzle ORM (`postgres.js`) | 1246 · 1243 · 1244 | 10 · 15 · 22 |
+| supabase-client (PostgREST) | **293.8 · 291.0 · 293.9** | 0 · 0 · 0 |
+
+**WRITE**
+
+| cenário | p50 rodada 1 · 2 · 3 | falhas (de 60 cada) |
+|---|---|---|
+| manual SQL (`@db/postgres`) | 388.7 · 389.3 · 388.9 | 0 · 0 · 0 |
+| manual SQL (`postgres.js`) | 1244 · 1241 · 1243 | 1 · 8 · 32 |
+| drizzle ORM (`postgres.js`) | 1247 · 1242 · 1244 | 22 · 0 · 0 |
+| supabase-client (PostgREST) | **307.6 · 283.5 · 281.9** | 0 · 0 · 0 |
+
+**A ordem se inverteu em relação ao local.** No local o `postgres.js` era o
+melhor caminho e o `@db/postgres` parametrizado era o vilão; no remoto o
+`postgres.js` é **4 a 7x mais lento que qualquer alternativa** e é o único que
+falha. E o cliente Supabase, que localmente empatava, aqui ganha da escrita
+manual por **4x** — sem nenhuma falha nas 360 requisições.
+
+#### Por que: o que importa é o número de round trips, não como a query é escrita
+
+Com RTT ≈ 175ms, dá pra ler a latência de cada cenário como um múltiplo dele:
+
+| cenário | p50 | ÷ 175ms | round trips |
+|---|---|---|---|
+| `@db/postgres`, query sem parâmetro | 176 | 1.0 | 1 |
+| supabase-client (1 request HTTP ao PostgREST) | ~290 | 1.7 | ~1 + TLS |
+| `@db/postgres`, query com `$1` | 389 | 2.2 | 2 (+ o stall de 40ms) |
+| `postgres.js` | ~1067 | 6.1 | ~6 |
+| `postgres.js` + drizzle | ~1244 | 7.1 | ~7 |
+
+A confirmação direta veio dos params `?diag=` do `qc-manual`, que existem desde
+a investigação local — três medições de cada, no remoto:
+
+| query | queryMs |
+|---|---|
+| read **sem** parâmetro | 176.9 · 174.9 · 175.0 |
+| read **com** `$1` | **389.9 · 388.7 · 388.6** |
+| write **sem** parâmetro | 177.0 · 176.3 · 176.8 |
+| write **com** `$1` | **389.1 · 388.9 · 388.2** |
+
+Idêntico ao padrão local, só que escalado pela rede: **não é leitura vs escrita,
+é ter parâmetro ou não**. E a diferença passou de ~45ms (local) para ~214ms
+(remoto) porque ~175ms daquilo é um round trip a mais, que o ambiente local não
+conseguia mostrar.
+
+**É por isso que o cliente Supabase ganha aqui.** Ele não é mais rápido por ser
+melhor escrito — é mais rápido porque o PostgREST colapsa a conversa inteira num
+**único** request HTTP, enquanto um driver do protocolo do Postgres paga de 2 a
+7 idas e voltas. Quando o RTT é ~0 (local), essa contagem é invisível e as quatro
+abordagens empatam em ~5-15ms. Quando o RTT é 175ms, a contagem **é** o
+resultado.
+
+#### As falhas, agora com a causa real
+
+O `app.onError` entregou de primeira o que a tentativa anterior nunca conseguiu:
+
+```
+PostgresError: (EMAXCONN) max client connections reached, limit: 200
+```
+
+Três coisas que isso corrige em relação à hipótese registrada antes:
+
+1. **O limite que estoura não é o `max_connections=60` do Postgres — é o teto de
+   clientes do Supavisor (200).** A hipótese antiga culpava o Postgres; era o
+   pooler.
+2. **Só falha em `postgres.js`** (`qc-manual-pgjs` 98/360, `qc-drizzle` 69/360).
+   `@db/postgres` e o cliente Supabase: **0 de 360 cada**. A explicação mais
+   consistente é o tempo de posse: cada query em `postgres.js` segura o slot ~6x
+   mais tempo (1067ms vs 176ms), então o mesmo tráfego exige muito mais slots
+   simultâneos. Isso é inferência a partir dos números medidos, não algo que o
+   POC provou instrumentando o Supavisor.
+3. **É acumulativo e se recupera sozinho.** As falhas sobem entre rodadas
+   consecutivas do mesmo cenário (drizzle read: 10 → 15 → 22; pgjs write:
+   1 → 8 → 32) e caem depois de rodadas do `supabase-client`, que não consomem
+   slot do pooler. É o mesmo tipo de degradação por uso acumulado do Resultado 6
+   do POC 1 — aqui do lado do pooler, não do Postgres.
+
+#### Sobre a operação (registrado porque custa tempo a quem repetir)
+
+O token da CLI expira em ~15-20 min de sessão. Se `functions deploy` ou
+`secrets list` responderem `{"message":"Unauthorized"}` com o login recém-feito,
+use um PAT de `supabase.com/dashboard/account/tokens` em `SUPABASE_ACCESS_TOKEN`
+— ele tem prioridade sobre a credencial guardada pelo `supabase login`.
 
 ### Conclusão do POC 2
 
+> Escopo: os itens 1-4 valem para o **ambiente local** (função e banco colados,
+> RTT ~0). Os itens 5-7 vêm do **remoto**, com função em `sa-east-1` e banco em
+> `us-west-2` (RTT ~175ms). Eles se contradizem de propósito — ver item 7.
+
 1. **Escrever a query na mão não é automaticamente mais rápido.** Com o driver
-   igualado, ganha ~4ms na leitura e **perde** na escrita pro cliente Supabase
-   no ambiente local. A vantagem existe, mas é pequena.
-2. **No ambiente remoto a conta muda a favor da conexão direta**, porque aí o
-   cliente Supabase paga um salto HTTP real até o PostgREST (~80ms p50 contra
-   ~5ms do SQL manual). Se latência de leitura é crítica e o volume é alto,
-   conexão direta via pooler vale; para CRUD comum, a diferença raramente
-   justifica abrir mão de RLS, PostgREST e tipos automáticos.
-3. **Drizzle custa quase nada** (+1.4 a +3.8ms sobre SQL manual no mesmo
+   igualado, ganha ~4ms na leitura e **perde** na escrita pro cliente Supabase.
+   A vantagem existe, mas é pequena.
+2. **Drizzle custa quase nada** (+1.4 a +3.8ms sobre SQL manual no mesmo
    driver). Tipagem e segurança contra SQL injection saem praticamente de graça
    — não é aí que está o gargalo.
-4. **A escolha do driver importou mais do que manual vs ORM vs cliente
+3. **A escolha do driver importou mais do que manual vs ORM vs cliente
    Supabase, por uma ordem de grandeza.** Antes de otimizar *como você escreve*
    a query, meça *por onde ela sai*. E desconfie de qualquer custo que não muda
    quando o ambiente muda — isso não é o banco, é o transporte.
-5. Metodologicamente: o resultado da primeira rodada era **plausível e errado**
-   (dava até pra justificar com o achado de fsync do POC 1). O que salvou foi
-   estranhar um número *constante demais* e ir medindo camada por camada até o
-   `psql`.
-# Poc-pooler
+4. Metodologicamente, duas vezes o mesmo tipo de erro quase passou:
+   - A primeira rodada era **plausível e errada** (dava até pra justificar com o
+     achado de fsync do POC 1). O que salvou foi estranhar um número
+     *constante demais* e medir camada por camada até o `psql`.
+   - Na primeira tentativa remota, o mesmo cenário **variava demais** entre
+     execuções, e qualquer rodada isolada daria uma conclusão diferente. Só
+     repetir a medição mostrou que a dispersão não era ruído. **Uma rodada não é
+     uma medição.**
+
+E do ambiente remoto:
+
+5. **A distância entre a function e o banco domina tudo.** Com a function em
+   `sa-east-1` e o banco em `us-west-2`, o que decide a latência é **quantos
+   round trips o driver faz**, não como a query foi escrita. A hierarquia local
+   (manual ≈ drizzle ≈ cliente Supabase, tudo em ~5-15ms) vira, no remoto,
+   1 RTT para `@db/postgres` sem parâmetro, ~1 para o cliente Supabase, 2 com
+   parâmetro, ~6 para `postgres.js` e ~7 com Drizzle — de 176ms a 1244ms.
+   **Antes de trocar de driver ou de ORM, confira se o banco está na mesma
+   região da function.** Esse único fato vale mais do que todo o resto do POC 2.
+6. **No remoto o cliente Supabase ganha, e ganha porque faz menos viagens.**
+   ~290ms contra 1244ms do SQL manual em `postgres.js`, com 0 falhas em 360
+   requisições contra 98. O PostgREST resolve tudo num request HTTP; um driver
+   do protocolo do Postgres não. A conclusão nº 1 (local) e esta (remota) são
+   opostas, e as duas estão certas nos seus ambientes.
+7. **A conclusão mais importante do POC 2 é que ele se contradiz.** O mesmo
+   código, o mesmo teste, dois ambientes — e a resposta para "SQL manual é mais
+   rápido que o cliente Supabase?" inverte. Não existe resposta portátil pra
+   essa pergunta: existe a resposta *da sua topologia*. Um benchmark de
+   biblioteca rodado só em `localhost` mede a biblioteca com a variável mais
+   cara (a rede) zerada — e é a que manda em produção.

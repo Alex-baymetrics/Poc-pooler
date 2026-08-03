@@ -43,4 +43,11 @@ app.get("/qc-drizzle", async (c) => {
   return jsonResponse(result);
 });
 
+// See qc-manual: surfaces the driver's real message so a remote 500 is
+// diagnosable instead of an opaque "Internal Server Error".
+app.onError((err, c) => {
+  console.error(`[qc-drizzle] ${err.name}: ${err.message}`);
+  return jsonResponse({ mode: "drizzle", error: `${err.name}: ${err.message}` }, 500);
+});
+
 Deno.serve(app.fetch);
