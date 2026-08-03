@@ -25,6 +25,10 @@ const CONCURRENCY = argNum("concurrency", 10);
 const WARMUP = argNum("warmup", 0);
 const ONLY = Deno.args.find((a) => a.startsWith("--only="))?.split("=")[1]; // "manual" | "drizzle" | "supabase-client"
 const OP = Deno.args.find((a) => a.startsWith("--op="))?.split("=")[1] ?? "read"; // "read" | "write"
+// A request that never comes back must count as a failure, not stall the run:
+// without this, one hung fetch parks its worker forever and the scenario never
+// finishes (which is exactly what killed a 10k write run at ~82 minutes).
+const TIMEOUT_MS = argNum("timeout", 30000);
 
 interface Sample {
   clientMs: number;
@@ -39,6 +43,7 @@ async function callOnce(fn: string): Promise<Sample> {
   try {
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${ANON_KEY}` },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const clientMs = performance.now() - t0;
     if (!res.ok) {
@@ -69,10 +74,28 @@ async function runScenario(fn: string, total: number, concurrency: number): Prom
 
 function stats(values: number[]) {
   const clean = values.filter((v) => !Number.isNaN(v)).sort((a, b) => a - b);
-  if (clean.length === 0) return { min: NaN, avg: NaN, p50: NaN, p95: NaN, p99: NaN, max: NaN };
+  if (clean.length === 0) {
+    return { min: NaN, avg: NaN, p50: NaN, p75: NaN, p95: NaN, p99: NaN, max: NaN };
+  }
   const pct = (p: number) => clean[Math.min(clean.length - 1, Math.floor((p / 100) * clean.length))];
   const avg = clean.reduce((a, b) => a + b, 0) / clean.length;
-  return { min: clean[0], avg, p50: pct(50), p95: pct(95), p99: pct(99), max: clean[clean.length - 1] };
+  return {
+    min: clean[0],
+    avg,
+    p50: pct(50),
+    p75: pct(75),
+    p95: pct(95),
+    p99: pct(99),
+    max: clean[clean.length - 1],
+  };
+}
+
+const HEADER = "scenario".padEnd(38) + ["min", "avg", "p50", "p75", "p95", "p99", "max"]
+  .map((h) => h.padStart(8)).join("");
+
+function row(label: string, r: ReturnType<typeof stats>) {
+  return label.padEnd(38) +
+    [r.min, r.avg, r.p50, r.p75, r.p95, r.p99, r.max].map((v) => fmt(v).padStart(8)).join("");
 }
 
 function fmt(n: number) {
@@ -81,7 +104,7 @@ function fmt(n: number) {
 
 async function main() {
   console.log(
-    `\nBenchmark: ${REQUESTS} requests, concurrency=${CONCURRENCY}, op=${OP}, warmup=${WARMUP}\nTarget: ${FUNCTIONS_URL}\n`,
+    `\nBenchmark: ${REQUESTS} requests, concurrency=${CONCURRENCY}, op=${OP}, warmup=${WARMUP}, timeout=${TIMEOUT_MS}ms\nTarget: ${FUNCTIONS_URL}\n`,
   );
 
   let scenarios: { label: string; fn: string; key: string }[] = [
@@ -112,29 +135,15 @@ async function main() {
   }
 
   console.log("Client-observed latency (ms), end-to-end including HTTP round trip:\n");
-  console.log(
-    "scenario".padEnd(38) + "min".padStart(8) + "avg".padStart(8) + "p50".padStart(8) +
-      "p95".padStart(8) + "p99".padStart(8) + "max".padStart(8),
-  );
+  console.log(HEADER);
   for (const s of scenarios) {
-    const r = rows[s.label].client;
-    console.log(
-      s.label.padEnd(38) + fmt(r.min).padStart(8) + fmt(r.avg).padStart(8) + fmt(r.p50).padStart(8) +
-        fmt(r.p95).padStart(8) + fmt(r.p99).padStart(8) + fmt(r.max).padStart(8),
-    );
+    console.log(row(s.label, rows[s.label].client));
   }
 
   console.log("\nServer-observed query latency (ms), excludes HTTP round trip:\n");
-  console.log(
-    "scenario".padEnd(38) + "min".padStart(8) + "avg".padStart(8) + "p50".padStart(8) +
-      "p95".padStart(8) + "p99".padStart(8) + "max".padStart(8),
-  );
+  console.log(HEADER);
   for (const s of scenarios) {
-    const r = rows[s.label].query;
-    console.log(
-      s.label.padEnd(38) + fmt(r.min).padStart(8) + fmt(r.avg).padStart(8) + fmt(r.p50).padStart(8) +
-        fmt(r.p95).padStart(8) + fmt(r.p99).padStart(8) + fmt(r.max).padStart(8),
-    );
+    console.log(row(s.label, rows[s.label].query));
   }
   console.log();
 }

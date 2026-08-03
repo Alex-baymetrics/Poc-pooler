@@ -560,11 +560,19 @@ export FUNCTIONS_URL="https://<project-ref>.supabase.co/functions/v1"
 export ANON_KEY="<anon key do projeto>"
 
 DEBUG=1 deno run --allow-net --allow-env scripts/bench-query-methods.ts \
-  --op=read --only=manual --requests=60 --concurrency=10 --warmup=15
+  --op=read --only=manual --requests=10000 --concurrency=10 --warmup=30 \
+  --timeout=30000 2> erros.txt
 ```
 
-`DEBUG=1` imprime o corpo dos erros — com o `app.onError` das functions, é assim
-que a mensagem real do driver aparece em vez de um 500 mudo.
+- `DEBUG=1` manda o corpo dos erros pro stderr — com o `app.onError` das
+  functions, é assim que a mensagem real do driver aparece em vez de um 500
+  mudo. Redirecione pra um arquivo: com 10k requisições são milhares de linhas.
+  Pra resumir: `sort erros.txt | uniq -c | sort -rn | head`.
+- `--timeout` (30s por padrão) faz requisição pendurada contar como falha em vez
+  de travar a bateria inteira. Sem ele, uma única requisição de 35 minutos
+  segurou um cenário por 84 minutos aqui.
+- Com `--requests=60` o teste mede latência; com `--requests=10000` ele mede
+  onde o pooler quebra. **São perguntas diferentes** — ver "Resultado remoto".
 
 Há **duas** baterias de números aqui: a local (logo abaixo) e a remota (seção
 "Resultado remoto", mais adiante). Elas **discordam entre si** — e é justamente
@@ -698,34 +706,58 @@ local o RTT é ~0ms.
 Isso não é um cenário artificial: criar o projeto aceitando a região padrão,
 estando no Brasil, é exatamente o que acontece por acidente.
 
-#### Resultado remoto (60 req, concorrência 10, warmup 15, 3 rodadas)
+#### Resultado remoto (10.000 requisições por cenário, concorrência 10)
+
+Uma primeira passada com 60 requisições × 3 rodadas serviu pra confirmar
+**reprodutibilidade**: os p50 repetiram dentro de ±3ms entre rodadas. Mas 60
+requisições não chegam perto de estressar o pooler — nela, três dos quatro
+cenários apareciam com **zero falhas**. A tabela abaixo é a de **10.000
+requisições por cenário** (80.000 no total), que é onde a diferença aparece.
 
 `queryMs` medido dentro da function — **não inclui** a viagem do benchmark até
-São Paulo. p50 de cada uma das 3 rodadas, lado a lado:
+São Paulo.
 
 **READ**
 
-| cenário | p50 rodada 1 · 2 · 3 | falhas (de 60 cada) |
-|---|---|---|
-| manual SQL (`@db/postgres`) | **175.9 · 176.1 · 176.1** | 0 · 0 · 0 |
-| manual SQL (`postgres.js`) | 1067 · 1068 · 1066 | 13 · 30 · 14 |
-| drizzle ORM (`postgres.js`) | 1246 · 1243 · 1244 | 10 · 15 · 22 |
-| supabase-client (PostgREST) | **293.8 · 291.0 · 293.9** | 0 · 0 · 0 |
+| cenário | falhas / 10.000 | p50 | p75 | p95 | p99 |
+|---|---|---|---|---|---|
+| manual SQL (`@db/postgres`) | 3.397 (34%) | **175.9** | **176.9** | 178.8 | 198.0 |
+| manual SQL (`postgres.js`) | 5.065 (51%) | 206.7 | 1068.7 | 1087.0 | 1354.3 |
+| drizzle ORM (`postgres.js`) | 4.723 (47%) | 1233.3 | 1246.9 | 1281.4 | 1776.7 |
+| supabase-client (PostgREST) | **0 (0%)** | 278.1 | 298.1 | 361.5 | 703.0 |
 
 **WRITE**
 
-| cenário | p50 rodada 1 · 2 · 3 | falhas (de 60 cada) |
-|---|---|---|
-| manual SQL (`@db/postgres`) | 388.7 · 389.3 · 388.9 | 0 · 0 · 0 |
-| manual SQL (`postgres.js`) | 1244 · 1241 · 1243 | 1 · 8 · 32 |
-| drizzle ORM (`postgres.js`) | 1247 · 1242 · 1244 | 22 · 0 · 0 |
-| supabase-client (PostgREST) | **307.6 · 283.5 · 281.9** | 0 · 0 · 0 |
+| cenário | falhas / 10.000 | p50 | p75 | p95 | p99 |
+|---|---|---|---|---|---|
+| manual SQL (`@db/postgres`) | 2.968 (30%) | **389.0** | **390.6** | 399.1 | 541.1 |
+| manual SQL (`postgres.js`) | 4.888 (49%) | 1232.4 | 1248.6 | 1325.6 | 1726.0 |
+| drizzle ORM (`postgres.js`) | 4.664 (47%) | 1233.0 | 1246.3 | 1265.4 | 1419.6 |
+| supabase-client (PostgREST) | **0 (0%)** | 280.6 | 304.3 | 370.1 | 685.3 |
+
+Duas coisas mudam de figura em relação à passada de 60 requisições:
+
+**1. Todo mundo que abre conexão Postgres falha — inclusive o `@db/postgres`.**
+Com 60 requisições ele dava 0 falhas e parecia o cenário mais sólido. Com
+10.000 ele falha em **um terço** das requisições. O volume não mudou a
+latência dele (o p50 continua 175.9ms, e o p75 fica a 1ms disso), mudou
+quantas requisições conseguem chegar até ela. **O cliente Supabase é o único
+com 0 falhas em 20.000 requisições** — as duas operações somadas.
+
+**2. O `postgres.js` na leitura vira bimodal.** p50 de 206.7ms mas p75 de
+1068.7ms: mais da metade das requisições que sobrevivem responde em ~1 round
+trip, e um quarto delas paga os ~6. A leitura mais plausível é que os ~1068ms
+sejam majoritariamente **custo de estabelecer a conexão**, não de executar a
+query — quem pega uma conexão já quente responde em ~206ms, perto do
+`@db/postgres`. É uma hipótese que a distribuição sugere; este POC não isolou
+setup de execução pra confirmar. (Na passada de 60 requisições o p50 era 1067ms
+justamente porque quase toda requisição precisava de conexão nova.)
 
 **A ordem se inverteu em relação ao local.** No local o `postgres.js` era o
 melhor caminho e o `@db/postgres` parametrizado era o vilão; no remoto o
-`postgres.js` é **4 a 7x mais lento que qualquer alternativa** e é o único que
-falha. E o cliente Supabase, que localmente empatava, aqui ganha da escrita
-manual por **4x** — sem nenhuma falha nas 360 requisições.
+`postgres.js` é o mais lento e um dos que mais falha. E o cliente Supabase, que
+localmente empatava, aqui é o único que não derruba requisição nenhuma sob
+volume.
 
 #### Por que: o que importa é o número de round trips, não como a query é escrita
 
@@ -734,10 +766,11 @@ Com RTT ≈ 175ms, dá pra ler a latência de cada cenário como um múltiplo de
 | cenário | p50 | ÷ 175ms | round trips |
 |---|---|---|---|
 | `@db/postgres`, query sem parâmetro | 176 | 1.0 | 1 |
-| supabase-client (1 request HTTP ao PostgREST) | ~290 | 1.7 | ~1 + TLS |
+| `postgres.js` com conexão já quente | 207 | 1.2 | ~1 |
+| supabase-client (1 request HTTP ao PostgREST) | ~280 | 1.6 | ~1 + TLS |
 | `@db/postgres`, query com `$1` | 389 | 2.2 | 2 (+ o stall de 40ms) |
-| `postgres.js` | ~1067 | 6.1 | ~6 |
-| `postgres.js` + drizzle | ~1244 | 7.1 | ~7 |
+| `postgres.js`, incluindo abrir conexão | ~1068 | 6.1 | ~6 |
+| `postgres.js` + drizzle | ~1233 | 7.0 | ~7 |
 
 A confirmação direta veio dos params `?diag=` do `qc-manual`, que existem desde
 a investigação local — três medições de cada, no remoto:
@@ -769,29 +802,62 @@ O `app.onError` entregou de primeira o que a tentativa anterior nunca conseguiu:
 PostgresError: (EMAXCONN) max client connections reached, limit: 200
 ```
 
-Três coisas que isso corrige em relação à hipótese registrada antes:
+Não é hipótese: contando as 4.664 falhas do `write`/`drizzle` por mensagem,
+**4.636 são `EMAXCONN` (99.4%)**, mais 20 timeouts de 30s e 1 erro de rede.
+
+Duas coisas que isso corrige em relação à hipótese registrada antes:
 
 1. **O limite que estoura não é o `max_connections=60` do Postgres — é o teto de
    clientes do Supavisor (200).** A hipótese antiga culpava o Postgres; era o
-   pooler.
-2. **Só falha em `postgres.js`** (`qc-manual-pgjs` 98/360, `qc-drizzle` 69/360).
-   `@db/postgres` e o cliente Supabase: **0 de 360 cada**. A explicação mais
-   consistente é o tempo de posse: cada query em `postgres.js` segura o slot ~6x
-   mais tempo (1067ms vs 176ms), então o mesmo tráfego exige muito mais slots
-   simultâneos. Isso é inferência a partir dos números medidos, não algo que o
-   POC provou instrumentando o Supavisor.
-3. **É acumulativo e se recupera sozinho.** As falhas sobem entre rodadas
-   consecutivas do mesmo cenário (drizzle read: 10 → 15 → 22; pgjs write:
-   1 → 8 → 32) e caem depois de rodadas do `supabase-client`, que não consomem
-   slot do pooler. É o mesmo tipo de degradação por uso acumulado do Resultado 6
-   do POC 1 — aqui do lado do pooler, não do Postgres.
+   pooler. As 17 conexões internas do Postgres nunca foram o problema.
+2. **Não é um defeito do `postgres.js` — é de qualquer coisa que abra conexão
+   Postgres.** Com 60 requisições só o `postgres.js` falhava, o que sugeria
+   culpa do driver. Com 10.000, o `@db/postgres` falha 30-34% também. O que o
+   `postgres.js` faz é chegar lá mais rápido (47-51%), consistente com ele
+   segurar o slot mais tempo. Quem não falha nunca é o único que **não consome
+   slot do pooler**: o cliente Supabase, 0 em 20.000.
+
+**É acumulativo e se recupera sozinho.** As falhas sobem entre rodadas
+consecutivas do mesmo cenário (na passada de 60: drizzle read 10 → 15 → 22;
+pgjs write 1 → 8 → 32) e caem depois de rodadas do `supabase-client`. É o mesmo
+tipo de degradação por uso acumulado do Resultado 6 do POC 1 — aqui do lado do
+pooler, não do Postgres.
+
+#### Ressalva de método: nem todas as colunas se comparam
+
+Os seis primeiros cenários rodaram **antes** de o benchmark ganhar timeout por
+requisição, e nesse regime uma requisição podia ficar pendurada indefinidamente.
+Ficou pendurada mesmo — a coluna `max` do lado cliente registra
+**2.125.708ms (35 minutos) numa única requisição** do `write`/`manual-pgjs`,
+137s numa do `read`/`manual` e 123s numa do `write`/`manual`. Esse cenário
+levou 84 minutos em vez dos ~20 esperados por causa disso.
+
+Como essas requisições **voltaram** (só que muito depois), entraram como
+sucesso, não como falha. Consequência:
+
+- **`p50` e `p75` são confiáveis** em todos os oito cenários — a grande maioria
+  das requisições não travou, então a mediana e o terceiro quartil não se movem.
+- **`avg`, `p99` e `max` dos seis primeiros cenários estão contaminados** e não
+  se comparam com os dois últimos. Por isso a tabela acima reporta p50/p75/p95/
+  p99 e **não** avg nem max.
+- A contagem de falhas dos seis primeiros é um **piso**: requisição pendurada
+  que voltou depois de 35 minutos não é, na prática, uma requisição atendida.
+
+O `--timeout` (30s por padrão) foi adicionado ao `bench-query-methods.ts` por
+causa disso. Com ele, o `write`/`drizzle` fechou em 17 minutos.
 
 #### Sobre a operação (registrado porque custa tempo a quem repetir)
 
-O token da CLI expira em ~15-20 min de sessão. Se `functions deploy` ou
+**O token da CLI expira em ~15-20 min de sessão.** Se `functions deploy` ou
 `secrets list` responderem `{"message":"Unauthorized"}` com o login recém-feito,
 use um PAT de `supabase.com/dashboard/account/tokens` em `SUPABASE_ACCESS_TOKEN`
 — ele tem prioridade sobre a credencial guardada pelo `supabase login`.
+
+**Matar o processo do benchmark não mata o `deno`.** Encerrar o `bash` que roda
+o script deixa o `deno` filho órfão e ainda batendo no projeto — aconteceu aqui,
+por 1h20, gerando resultado num log já dado como abandonado e sobrepondo-se a
+uma corrida nova. Mate o processo `deno` diretamente e confira com
+`ps -ef | grep bench-query` antes de começar outra bateria.
 
 ### Conclusão do POC 2
 
@@ -829,13 +895,25 @@ E do ambiente remoto:
    **Antes de trocar de driver ou de ORM, confira se o banco está na mesma
    região da function.** Esse único fato vale mais do que todo o resto do POC 2.
 6. **No remoto o cliente Supabase ganha, e ganha porque faz menos viagens.**
-   ~290ms contra 1244ms do SQL manual em `postgres.js`, com 0 falhas em 360
-   requisições contra 98. O PostgREST resolve tudo num request HTTP; um driver
-   do protocolo do Postgres não. A conclusão nº 1 (local) e esta (remota) são
-   opostas, e as duas estão certas nos seus ambientes.
-7. **A conclusão mais importante do POC 2 é que ele se contradiz.** O mesmo
+   p50 de ~280ms contra ~1233ms do SQL manual em `postgres.js`. O PostgREST
+   resolve tudo num request HTTP; um driver do protocolo do Postgres não. A
+   conclusão nº 1 (local) e esta (remota) são opostas, e as duas estão certas
+   nos seus ambientes.
+7. **Sob volume, o que separa as abordagens não é latência — é sobreviver.**
+   Em 10.000 requisições por cenário, os três que abrem conexão Postgres falham
+   de **30% a 51%**, com 99.4% das falhas sendo `EMAXCONN` do Supavisor. O
+   cliente Supabase falha **0 em 20.000**, porque não consome slot do pooler.
+   Uma diferença de 1 segundo de p50 é discutível; um terço das requisições
+   caindo, não. E isso **só apareceu no volume**: com 60 requisições, três dos
+   quatro cenários mostravam zero falhas.
+8. **A conclusão mais importante do POC 2 é que ele se contradiz.** O mesmo
    código, o mesmo teste, dois ambientes — e a resposta para "SQL manual é mais
    rápido que o cliente Supabase?" inverte. Não existe resposta portátil pra
    essa pergunta: existe a resposta *da sua topologia*. Um benchmark de
    biblioteca rodado só em `localhost` mede a biblioteca com a variável mais
    cara (a rede) zerada — e é a que manda em produção.
+9. **E o mesmo vale pro tamanho da amostra.** As conclusões 1-6 sobreviveram
+   ao aumento de 60 para 10.000 requisições; a leitura das falhas não. Um POC
+   que roda até "dar um número" mede o número; um que roda até o sistema doer
+   descobre onde ele quebra. Aqui os dois regimes cabem no mesmo script —
+   só muda o `--requests`.
